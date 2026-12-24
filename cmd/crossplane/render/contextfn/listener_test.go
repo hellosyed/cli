@@ -18,6 +18,7 @@ package contextfn
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -58,5 +59,66 @@ func TestListenerRoundTrip(t *testing.T) {
 
 	if diff := cmp.Diff(mustStruct(t, data), rsp.GetContext(), protocmp.Transform()); diff != "" {
 		t.Errorf("context (-want +got):\n%s", diff)
+	}
+}
+
+// TestStartClaimsTarget checks that no one else can listen on the target we
+// advertise. Without that guarantee the kernel may hand connections meant for
+// the context function to another process. This can only fail on platforms such
+// as macOS, where a wildcard listener doesn't reserve the loopback address.
+func TestStartClaimsTarget(t *testing.T) {
+	h, err := Start(t.Context(), logging.NewNopLogger(), nil)
+	if err != nil {
+		t.Fatalf("Start(...): %v", err)
+	}
+	defer h.Stop()
+
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "tcp", h.target)
+	if err == nil {
+		_ = lis.Close()
+		t.Errorf("Listen(%q): want error because the context function holds the address, got none", h.target)
+	}
+}
+
+func TestAcceptsLoopback(t *testing.T) {
+	var lc net.ListenConfig
+
+	ours, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen(...): %v", err)
+	}
+	defer ours.Close()
+
+	theirs, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen(...): %v", err)
+	}
+	defer theirs.Close()
+
+	cases := map[string]struct {
+		reason string
+		addr   net.Addr
+		want   bool
+	}{
+		"OurListener": {
+			reason: "We should return true when our listener accepts the connection.",
+			addr:   ours.Addr(),
+			want:   true,
+		},
+		"AnotherListener": {
+			reason: "We should return false when another listener accepts the connection.",
+			addr:   theirs.Addr(),
+			want:   false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := acceptsLoopback(t.Context(), ours, tc.addr.(*net.TCPAddr).Port)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("\n%s\nacceptsLoopback(...): -want, +got:\n%s", tc.reason, diff)
+			}
+		})
 	}
 }
